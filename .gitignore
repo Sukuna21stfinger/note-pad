@@ -49,12 +49,17 @@ coverage.xml
 *~
 .DS_Store
 
-# Application data
+# Application data (personal)
 data/notes/
 data/index.json
+data/.encryption_key
+data/settings.json
+
+# Junk files
+run_out.txt
 
 # Virtual environments
 venv/
 ENV/
 env/
-node_modules/ 
+node_modules/
