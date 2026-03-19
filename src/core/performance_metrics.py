@@ -42,9 +42,8 @@ class PerformanceMetrics:
     def save_metrics(self):
         """Save metrics to file"""
         try:
-            metrics = self.load_metrics()
             with open(self.metrics_file, 'w', encoding='utf-8') as f:
-                json.dump(metrics, f, indent=2)
+                json.dump({'sessions': []}, f, indent=2)
         except Exception as e:
             print(f"Error saving metrics: {e}")
     

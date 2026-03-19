@@ -50,7 +50,7 @@ class VersionHistory:
             try:
                 with open(version_file, 'r', encoding='utf-8') as f:
                     versions = json.load(f)
-            except:
+            except Exception:
                 versions = []
         
         # Create new version

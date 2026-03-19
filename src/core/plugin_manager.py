@@ -66,7 +66,7 @@ class PluginManager:
             try:
                 with open(self.plugin_metadata_file, 'r', encoding='utf-8') as f:
                     self.plugin_metadata = json.load(f)
-            except:
+            except Exception:
                 self.plugin_metadata = {'plugins': []}
         else:
             self.plugin_metadata = {'plugins': []}

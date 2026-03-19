@@ -42,7 +42,7 @@ class CrashRecoveryManager:
             try:
                 with open(self.recovery_state_file, 'r', encoding='utf-8') as f:
                     self.recovery_state = json.load(f)
-            except:
+            except Exception:
                 self.recovery_state = self._create_empty_recovery_state()
         else:
             self.recovery_state = self._create_empty_recovery_state()
@@ -213,7 +213,7 @@ class CrashRecoveryManager:
                                 'timestamp': data.get('timestamp'),
                                 'content_length': len(data.get('content', ''))
                             })
-                    except:
+                    except Exception:
                         pass
         except Exception as e:
             print(f"Error listing snapshots: {e}")

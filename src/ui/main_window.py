@@ -2,11 +2,13 @@
 Main application window with notebook-style interface
 """
 
+import os
+
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
     QTreeWidget, QTreeWidgetItem, QTextEdit, QPushButton, QToolBar,
     QComboBox, QSpinBox, QColorDialog, QMessageBox, QStatusBar,
-    QLabel, QLineEdit, QMenu, QScrollArea, QFrame, QCheckBox,
+    QLabel, QLineEdit, QMenu, QScrollArea, QFrame, QCheckBox, QFileDialog,
     QShortcut, QApplication
 )
 from PyQt5.QtCore import Qt, QSize, pyqtSignal, QTimer, QUrl, QUrlQuery
@@ -35,14 +37,49 @@ class LinkTextEdit(QTextEdit):
     """Custom QTextEdit that handles link clicks"""
     
     link_clicked = pyqtSignal(str)  # Emits note ID when link is clicked
+    checkbox_toggled = pyqtSignal()
     
     def __init__(self, parent=None):
         super().__init__(parent)
+
+    def _toggle_checkbox_at_cursor(self, cursor):
+        """Toggle checkbox marker at the beginning of a checklist line."""
+        block = cursor.block()
+        if not block.isValid():
+            return False
+
+        block_text = block.text()
+        if not (block_text.startswith("☐ ") or block_text.startswith("✅ ")):
+            return False
+
+        # Only toggle when click occurs on/near the checkbox marker.
+        char_offset = cursor.position() - block.position()
+        if char_offset > 1:
+            return False
+
+        block_cursor = QTextCursor(block)
+        block_cursor.movePosition(QTextCursor.StartOfBlock)
+        block_cursor.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 1)
+        marker = block_cursor.selectedText()
+        if marker == "☐":
+            block_cursor.insertText("✅")
+            self.checkbox_toggled.emit()
+            return True
+        if marker == "✅":
+            block_cursor.insertText("☐")
+            self.checkbox_toggled.emit()
+            return True
+
+        return False
     
     def mousePressEvent(self, e):
         """Handle mouse press to detect link clicks"""
         if e.button() == Qt.LeftButton:
             cursor = self.cursorForPosition(e.pos())
+
+            if self._toggle_checkbox_at_cursor(cursor):
+                return
+
             cursor.select(QTextCursor.WordUnderCursor)
             
             # Check if cursor is on an anchor/link
@@ -80,9 +117,10 @@ class AdvancedNotepadWindow(QMainWindow):
         # Current note tracking
         self.current_note_id = None
         self.notes_map = {}
-        # Dark mode removed — always use light theme
-        self.is_dark_mode = False
+        # Load theme preference from settings
+        self.is_dark_mode = self.settings.is_dark_mode()
         self.has_valid_note_open = False  # Track if user has created/opened a note
+        self.shortcuts_initialized = False
         
         # Setup custom style
         self._setup_styles()
@@ -102,426 +140,492 @@ class AdvancedNotepadWindow(QMainWindow):
         # Start auto-save
         self.auto_save.save_requested.connect(self._on_auto_save)
         self.auto_save.start()
-        
-        self.auto_save_label = QLabel("✓ Auto-save: Ready")
-        self.auto_save_label.setFont(QFont("Segoe UI", 10))
-        self.auto_save_label.setStyleSheet("""
-            color: #27ae60;
-            font-weight: bold;
-            padding: 0px 10px;
-        """)
-        self.status_bar.addWidget(self.auto_save_label)
     
     def _setup_status_bar(self):
         """Setup status bar with word count and auto-save indicators"""
-        # Status bar
         self.status_bar = QStatusBar()
-        self.status_bar.setStyleSheet("""
-            QStatusBar {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #f0ebe2, stop:1 #e8e0d5);
-                color: #2c2c2c;
-                border-top: 1px solid #d9cbbe;
-                padding: 3px;
-            }
-        """)
         self.setStatusBar(self.status_bar)
-        
+
         self.word_count_label = QLabel("Words: 0 | Characters: 0")
         self.word_count_label.setFont(QFont("Segoe UI", 10))
-        self.word_count_label.setStyleSheet("""
-            color: #a87f4a;
-            font-weight: 500;
+        self.status_bar.addPermanentWidget(self.word_count_label)
+
+        self.auto_save_label = QLabel()
+        self.auto_save_label.setFont(QFont("Segoe UI", 10))
+        self.status_bar.addWidget(self.auto_save_label)
+
+        self._auto_save_state = "ready"
+        self._apply_status_bar_theme()
+
+    def _apply_status_bar_theme(self):
+        """Apply status bar colors for the current theme."""
+        tokens = self._get_theme_tokens()
+        self.status_bar.setStyleSheet(f"""
+            QStatusBar {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                          stop:0 {tokens['status_bg_top']}, stop:1 {tokens['status_bg_bottom']});
+                color: {tokens['status_text']};
+                border-top: 1px solid {tokens['status_border']};
+                padding: 3px;
+            }}
+        """)
+        self.word_count_label.setStyleSheet(f"""
+            color: {tokens['word_count']};
+            font-weight: 600;
             padding: 0px 10px;
         """)
-        self.status_bar.addPermanentWidget(self.word_count_label)
-        
-        self.auto_save_label = QLabel("✓ Auto-save: Ready")
-        self.auto_save_label.setFont(QFont("Segoe UI", 10))
-        self.auto_save_label.setStyleSheet("""
-            color: #27ae60;
+        self._set_auto_save_state(self._auto_save_state)
+
+    def _set_auto_save_state(self, state):
+        """Apply auto-save label text and color."""
+        if not hasattr(self, "auto_save_label"):
+            return
+
+        tokens = self._get_theme_tokens()
+        self._auto_save_state = state
+
+        labels = {
+            "ready": "\u2713 Auto-save: Ready",
+            "pending": "\u23F1 Auto-save: Pending...",
+            "saved": "\u2713 Auto-save: Saved",
+            "error": "\u26A0 Auto-save: Error",
+        }
+        colors = {
+            "ready": tokens["auto_ready"],
+            "pending": tokens["auto_pending"],
+            "saved": tokens["auto_saved"],
+            "error": tokens["auto_error"],
+        }
+
+        self.auto_save_label.setText(labels.get(state, labels["ready"]))
+        self.auto_save_label.setStyleSheet(f"""
+            color: {colors.get(state, tokens['auto_ready'])};
             font-weight: bold;
             padding: 0px 10px;
         """)
-        self.status_bar.addWidget(self.auto_save_label)
-    
+
     def _setup_styles(self):
-        """Setup application-wide styles with dark mode support"""
+        """Setup application-wide styles using centralized theme tokens."""
+        tokens = self._get_theme_tokens()
+
+        palette = QPalette()
+        palette.setColor(QPalette.Window, QColor(tokens["window_bottom"]))
+        palette.setColor(QPalette.Base, QColor(tokens["editor_bg"]))
+        palette.setColor(QPalette.AlternateBase, QColor(tokens["panel_bg"]))
+        palette.setColor(QPalette.Text, QColor(tokens["text"]))
+        palette.setColor(QPalette.WindowText, QColor(tokens["text"]))
+        palette.setColor(QPalette.Button, QColor(tokens["panel_bg"]))
+        palette.setColor(QPalette.ButtonText, QColor(tokens["text"]))
+        palette.setColor(QPalette.Highlight, QColor(tokens["accent"]))
+        self.setPalette(palette)
+
+        self.setStyleSheet(self._build_main_stylesheet(tokens))
+
+    def _get_theme_tokens(self):
+        """Return visual tokens for the active theme."""
         if self.is_dark_mode:
-            self._setup_dark_theme()
-        else:
-            self._setup_light_theme()
-    
-    def _setup_light_theme(self):
-        """Setup light theme colors with enhanced modern design"""
-        # Enhanced notebook-inspired color scheme
-        notebook_palette = QPalette()
-        
-        # Modern sophisticated colors
-        cream_color = QColor("#f8f6f1")
-        dark_text = QColor("#2c2c2c")
-        accent_gold = QColor("#d4a574")
-        
-        notebook_palette.setColor(QPalette.Window, cream_color)
-        notebook_palette.setColor(QPalette.Base, cream_color)
-        notebook_palette.setColor(QPalette.AlternateBase, QColor("#f0ebe2"))
-        notebook_palette.setColor(QPalette.Text, dark_text)
-        notebook_palette.setColor(QPalette.ButtonText, dark_text)
-        notebook_palette.setColor(QPalette.Button, QColor("#e8e0d5"))
-        
-        self.setPalette(notebook_palette)
-        
-        # Global stylesheet with enhanced styling
-        self.setStyleSheet("""
-            QMainWindow {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #faf8f3, stop:1 #f0ebe2);
+            return {
+                "window_top": "#1c1f24",
+                "window_bottom": "#21262d",
+                "central_bg": "#1e2229",
+                "panel_bg": "#252b33",
+                "panel_border": "#3a434f",
+                "text": "#d7dbe2",
+                "muted_text": "#9aa3af",
+                "accent": "#9f7e58",
+                "accent_hover": "#b08d63",
+                "accent_pressed": "#8b6d4d",
+                "toolbar_bg_top": "#232a33",
+                "toolbar_bg_bottom": "#1f252e",
+                "toolbar_border": "#394451",
+                "toolbar_label": "#c9b08f",
+                "input_bg": "#2a313b",
+                "input_border": "#404b58",
+                "input_hover": "#556375",
+                "tree_hover": "#303946",
+                "tree_selected_top": "#3b342c",
+                "tree_selected_bottom": "#312b24",
+                "editor_bg": "#262d37",
+                "editor_border": "#3d4756",
+                "status_bg_top": "#232a33",
+                "status_bg_bottom": "#1d232c",
+                "status_border": "#394450",
+                "status_text": "#d6dbe3",
+                "word_count": "#c7ad8a",
+                "title_text": "#d9c1a0",
+                "stats_bg": "#2a313b",
+                "stats_border": "#404b58",
+                "stats_text": "#ced5de",
+                "menu_bg": "#2a313b",
+                "menu_border": "#404b58",
+                "menu_selected": "#36404d",
+                "scroll_track": "#232a33",
+                "scroll_handle": "#556273",
+                "scroll_handle_hover": "#68788d",
+                "auto_ready": "#6fbf90",
+                "auto_pending": "#d0ad69",
+                "auto_saved": "#6fbf90",
+                "auto_error": "#c47a72",
             }
-            QWidget {
+
+        return {
+            "window_top": "#fbf8f2",
+            "window_bottom": "#eee4d5",
+            "central_bg": "#f8f2e8",
+            "panel_bg": "#fffaf2",
+            "panel_border": "#dbc7aa",
+            "text": "#2f2a24",
+            "muted_text": "#6f5f4b",
+            "accent": "#c18a53",
+            "accent_hover": "#ce9a66",
+            "accent_pressed": "#ab7443",
+            "toolbar_bg_top": "#f2e5d2",
+            "toolbar_bg_bottom": "#e2d1bb",
+            "toolbar_border": "#cdb89c",
+            "toolbar_label": "#765433",
+            "input_bg": "#fff9f0",
+            "input_border": "#cdb79f",
+            "input_hover": "#c18a53",
+            "tree_hover": "#f5e6d1",
+            "tree_selected_top": "#ead5b5",
+            "tree_selected_bottom": "#dfc39b",
+            "editor_bg": "#fffdfa",
+            "editor_border": "#dac7ab",
+            "status_bg_top": "#f1e6d8",
+            "status_bg_bottom": "#e6d8c8",
+            "status_border": "#d1bba0",
+            "status_text": "#2f2a24",
+            "word_count": "#9a6837",
+            "title_text": "#9a6837",
+            "stats_bg": "#f7e8d2",
+            "stats_border": "#dbc7aa",
+            "stats_text": "#8d6034",
+            "menu_bg": "#fff8ee",
+            "menu_border": "#d8c2a4",
+            "menu_selected": "#ead6b8",
+            "scroll_track": "#efe2cd",
+            "scroll_handle": "#c49a69",
+            "scroll_handle_hover": "#ad8150",
+            "auto_ready": "#2f9d5a",
+            "auto_pending": "#d8942f",
+            "auto_saved": "#2f9d5a",
+            "auto_error": "#b84e45",
+        }
+
+    def _build_main_stylesheet(self, t):
+        """Build main window stylesheet from theme tokens."""
+        return f"""
+            QMainWindow {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #faf8f3, stop:1 #f0ebe2);
-                color: #2c2c2c;
-            }
-            QTreeWidget {
-                background-color: #fef9f3;
-                color: #2c2c2c;
-                border: 2px solid #d4c5b0;
+                                          stop:0 {t['window_top']}, stop:1 {t['window_bottom']});
+            }}
+            QWidget#MainCentralWidget {{
+                background-color: {t['central_bg']};
+            }}
+            QWidget#LeftPanelContainer, QWidget#RightPanelContainer {{
+                background: transparent;
+            }}
+            QLabel {{
+                color: {t['text']};
+                background: transparent;
+            }}
+            QLabel#SidebarTitleLabel, QLabel#NoteTitleLabel {{
+                color: {t['title_text']};
+                background-color: transparent;
+                font-family: Georgia;
+                font-weight: bold;
+            }}
+            QLabel#ToolbarContextLabel {{
+                color: {t['toolbar_label']};
+                font-weight: 700;
+            }}
+            QLabel#StatsLabel {{
+                color: {t['stats_text']};
+                font-weight: 600;
+                background-color: {t['stats_bg']};
+                padding: 6px 12px;
+                border-radius: 6px;
+                border: 1px solid {t['stats_border']};
+            }}
+            QTreeWidget {{
+                background-color: {t['panel_bg']};
+                color: {t['text']};
+                border: 1px solid {t['panel_border']};
                 border-radius: 8px;
-                padding: 10px;
+                padding: 8px;
                 outline: none;
                 font-size: 11px;
                 show-decoration-selected: 1;
                 font-weight: 500;
-            }
-            QTreeWidget::item {
+            }}
+            QHeaderView::section {{
+                background-color: transparent;
+                color: {t['muted_text']};
+                border: none;
+                padding: 0px 0px 6px 0px;
+                font-weight: 600;
+            }}
+            QTreeWidget::item {{
                 padding: 6px;
                 border-radius: 4px;
                 background: transparent;
-            }
-            QTreeWidget::item:selected {
+            }}
+            QTreeWidget::item:selected {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #e8dcc5, stop:1 #dfd0b5);
-                color: #2c2c2c;
-                border: 1px solid #d4a574;
+                                          stop:0 {t['tree_selected_top']}, stop:1 {t['tree_selected_bottom']});
+                color: {t['text']};
+                border: 1px solid {t['accent']};
                 font-weight: 600;
                 border-radius: 4px;
-            }
-            QTreeWidget::item:selected:focus {
+            }}
+            QTreeWidget::item:selected:focus {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #e8dcc5, stop:1 #dfd0b5);
-            }
-            QTreeWidget::item:hover {
-                background-color: #f5ead8;
+                                          stop:0 {t['tree_selected_top']}, stop:1 {t['tree_selected_bottom']});
+            }}
+            QTreeWidget::item:hover {{
+                background-color: {t['tree_hover']};
                 border-radius: 4px;
-            }
-            QTextEdit {
-                background-color: #fffbf7;
-                color: #2c2c2c;
-                border: 2px solid #d9cbbe;
+            }}
+            QTextEdit {{
+                background-color: {t['editor_bg']};
+                color: {t['text']};
+                border: 1px solid {t['editor_border']};
                 border-radius: 8px;
-                padding: 18px;
-                font-family: 'Segoe UI', serif;
+                padding: 14px;
+                font-family: 'Segoe UI';
                 font-size: 12px;
-                line-height: 1.8;
-                margin: 5px;
-            }
-            QTextEdit:focus {
-                border: 2px solid #d4a574;
-                background-color: #fffbf7;
-            }
-            QPushButton {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #d4a574, stop:1 #b8895f);
-                color: white;
-                border: none;
+                margin: 4px 0px;
+            }}
+            QTextEdit:focus {{
+                border: 1px solid {t['accent']};
+            }}
+            QPushButton {{
+                background-color: {t['panel_bg']};
+                color: {t['text']};
+                border: 1px solid {t['panel_border']};
                 border-radius: 6px;
-                padding: 8px 16px;
-                font-weight: bold;
+                padding: 8px 14px;
+                font-weight: 600;
                 font-size: 11px;
                 min-height: 32px;
                 max-height: 32px;
-            }
-            QPushButton:hover {
+            }}
+            QPushButton:hover {{
+                border: 1px solid {t['input_hover']};
+            }}
+            QPushButton:pressed {{
+                background-color: {t['input_bg']};
+            }}
+            QPushButton:disabled {{
+                color: {t['muted_text']};
+                border-color: {t['panel_border']};
+            }}
+            QToolBar {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #dab080, stop:1 #c0945b);
-            }
-            QPushButton:pressed {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #c89560, stop:1 #a8743f);
-            }
-            QPushButton:focus {
-                outline: none;
-                border: none;
-            }
-            QToolBar {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #f0e8dc, stop:1 #e2d5c3);
-                border-bottom: 2px solid #c9bba8;
-                padding: 8px;
-                border-radius: 6px;
-                margin: 5px 5px 0px 5px;
-            }
-            QLabel {
-                color: #2c2c2c;
-                background: transparent;
-            }
-            QComboBox {
-                background-color: #fef9f3;
-                color: #2c2c2c;
-                border: 1.5px solid #d9cbbe;
-                border-radius: 5px;
-                padding: 6px 8px;
-                font-size: 11px;
-                font-weight: 500;
-            }
-            QComboBox:hover {
-                border: 1.5px solid #d4a574;
-                background-color: #fffbf7;
-            }
-            QComboBox::drop-down {
-                border: none;
-                background: transparent;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #fef9f3;
-                color: #2c2c2c;
-                selection-background-color: #e8dcc5;
-                border: 1px solid #d9cbbe;
-            }
-            QLineEdit {
-                background-color: #fef9f3;
-                color: #2c2c2c;
-                border: 1.5px solid #d9cbbe;
-                border-radius: 5px;
-                padding: 7px 10px;
-                font-size: 11px;
-                selection-background-color: #d4a574;
-            }
-            QLineEdit:focus {
-                border: 1.5px solid #d4a574;
-                background-color: #fffbf7;
-            }
-            QStatusBar {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #f0ebe2, stop:1 #e8dfd5);
-                color: #2c2c2c;
-                border-top: 1px solid #d9cbbe;
-                font-weight: 500;
-                padding: 3px;
-            }
-            QSpinBox {
-                background-color: #fef9f3;
-                color: #2c2c2c;
-                border: 1.5px solid #d9cbbe;
-                border-radius: 4px;
-                padding: 4px;
-                font-size: 11px;
-            }
-            QSpinBox:focus {
-                border: 1.5px solid #d4a574;
-            }
-            QMenu {
-                background-color: #fef9f3;
-                color: #2c2c2c;
-                border: 1px solid #d9cbbe;
-                border-radius: 4px;
-            }
-            QMenu::item:hover {
-                background-color: #f0ebe2;
-            }
-            QMenu::item:selected {
-                background-color: #e8dcc5;
-            }
-        """)
-    
-    def _setup_dark_theme(self):
-        """Setup dark theme colors - professional dark mode with white text"""
-        # Dark theme palette
-        dark_palette = QPalette()
-        
-        dark_bg = QColor("#1a1a1a")
-        dark_grey = QColor("#2d2d2d")
-        darker_grey = QColor("#1f1f1f")
-        light_text = QColor("#ffffff")
-        
-        dark_palette.setColor(QPalette.Window, dark_bg)
-        dark_palette.setColor(QPalette.Base, dark_grey)
-        dark_palette.setColor(QPalette.WindowText, light_text)
-        dark_palette.setColor(QPalette.Text, light_text)
-        dark_palette.setColor(QPalette.Button, dark_grey)
-        dark_palette.setColor(QPalette.ButtonText, light_text)
-        self.setPalette(dark_palette)
-        
-        dark_stylesheet = """
-            QWidget {
-                background-color: #1a1a1a;
-                color: #ffffff;
-            }
-            QMainWindow {
-                background-color: #1a1a1a;
-            }
-            QTextEdit {
-                background-color: #2d2d2d;
-                color: #ffffff;
-                border: 2px solid #404040;
-                border-radius: 4px;
+                                          stop:0 {t['toolbar_bg_top']}, stop:1 {t['toolbar_bg_bottom']});
+                border: 1px solid {t['toolbar_border']};
+                border-radius: 9px;
                 padding: 6px;
-                font-size: 12px;
-            }
-            QTreeWidget {
-                background-color: #2d2d2d;
-                color: #ffffff;
-                border: 2px solid #404040;
-                border-radius: 4px;
-                gridline-color: #404040;
-                show-decoration-selected: 1;
-            }
-            QTreeWidget::item {
-                padding: 5px;
-                border-radius: 4px;
-            }
-            QTreeWidget::item:selected {
-                background-color: transparent;
-                color: #ffffff;
-                border: none;
-                font-weight: normal;
-            }
-            QTreeWidget::item:selected:focus {
-                background-color: transparent;
-            }
-            QTreeWidget::item:hover {
-                background-color: #383838;
-            }
-            QToolBar {
+                margin: 2px 5px 0px 5px;
+                spacing: 5px;
+                min-height: 48px;
+            }}
+            QToolBar::separator {{
+                background-color: {t['toolbar_border']};
+                width: 1px;
+                margin: 6px 4px;
+            }}
+            QToolBar QLabel {{
+                color: {t['toolbar_label']};
+                font-weight: 700;
+                background: transparent;
+            }}
+            QToolBar QPushButton {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #f0e8dc, stop:1 #e2d5c3);
-                border-bottom: 2px solid #c9bba8;
-                padding: 8px;
-                spacing: 8px;
-            }
-            QToolBar QLabel {
-                color: #2c2c2c;
-            }
-            QToolBar QComboBox {
-                background-color: #fef9f3;
-                color: #2c2c2c;
-                border: 1px solid #c9bba8;
-                border-radius: 3px;
+                                          stop:0 {t['accent_hover']}, stop:1 {t['accent']});
+                color: #ffffff;
+                border: 1px solid {t['accent_pressed']};
+                border-radius: 6px;
+                padding: 6px 12px;
+                font-weight: 700;
+                min-height: 32px;
+                max-height: 32px;
+            }}
+            QToolBar QPushButton:hover {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                          stop:0 {t['accent_hover']}, stop:1 {t['accent_hover']});
+            }}
+            QToolBar QPushButton:pressed {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                          stop:0 {t['accent_pressed']}, stop:1 {t['accent_pressed']});
+            }}
+            QToolBar QPushButton:checked {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                          stop:0 {t['accent_pressed']}, stop:1 {t['accent_pressed']});
+            }}
+            QComboBox {{
+                background-color: {t['input_bg']};
+                color: {t['text']};
+                border: 1px solid {t['input_border']};
+                border-radius: 5px;
                 padding: 6px 8px;
+                font-size: 11px;
+                font-weight: 500;
+            }}
+            QComboBox:hover {{
+                border: 1px solid {t['input_hover']};
+            }}
+            QComboBox::drop-down {{
+                border: none;
+                background: transparent;
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: {t['panel_bg']};
+                color: {t['text']};
+                selection-background-color: {t['menu_selected']};
+                border: 1px solid {t['input_border']};
+            }}
+            QToolBar QComboBox {{
                 min-height: 32px;
                 max-height: 32px;
                 min-width: 60px;
-            }
-            QToolBar QComboBox::drop-down {
-                border: none;
-                background-color: #fef9f3;
-            }
-            QPushButton {
-                background-color: #2d2d2d;
-                color: #ffffff;
-                border: 2px solid #505050;
+            }}
+            QLineEdit {{
+                background-color: {t['input_bg']};
+                color: {t['text']};
+                border: 1px solid {t['input_border']};
                 border-radius: 5px;
-                padding: 8px 16px;
-                font-weight: bold;
+                padding: 7px 10px;
                 font-size: 11px;
-                min-height: 32px;
-                max-height: 32px;
-            }
-            QPushButton:hover {
-                background-color: #3d3d3d;
-                border: 2px solid #707070;
-            }
-            QPushButton:pressed {
-                background-color: #1a1a1a;
-                border: 2px solid #505050;
-            }
-            QComboBox {
-                background-color: #fef9f3;
-                color: #2c2c2c;
-                border: 1.5px solid #d9cbbe;
+                selection-background-color: {t['accent']};
+            }}
+            QLineEdit:focus {{
+                border: 1px solid {t['accent']};
+            }}
+            QSpinBox {{
+                background-color: {t['input_bg']};
+                color: {t['text']};
+                border: 1px solid {t['input_border']};
                 border-radius: 4px;
-                padding: 6px;
+                padding: 4px;
                 font-size: 11px;
-            }
-            QComboBox:hover {
-                border: 1.5px solid #d4a574;
-                background-color: #fffbf7;
-            }
-            QComboBox::drop-down {
-                border: none;
-                background-color: #fef9f3;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #2d2d2d;
-                color: #ffffff;
-                selection-background-color: #404040;
-                border: 2px solid #505050;
-            }
-            QLineEdit {
-                background-color: #2d2d2d;
-                color: #ffffff;
-                border: 2px solid #505050;
+            }}
+            QSpinBox:focus {{
+                border: 1px solid {t['accent']};
+            }}
+            QMenu {{
+                background-color: {t['menu_bg']};
+                color: {t['text']};
+                border: 1px solid {t['menu_border']};
                 border-radius: 4px;
-                padding: 6px;
-                font-size: 11px;
-            }
-            QLineEdit:focus {
-                border: 2px solid #707070;
-                background-color: #3d3d3d;
-            }
-            QStatusBar {
-                background-color: #252525;
-                color: #ffffff;
-                border-top: 2px solid #404040;
-            }
-            QMenu {
-                background-color: #2d2d2d;
-                color: #ffffff;
-                border: 2px solid #505050;
-            }
-            QMenu::item:selected {
-                background-color: #404040;
-            }
-            QLabel {
-                color: #ffffff;
-            }
-            QScrollBar:vertical {
-                background-color: #2d2d2d;
-                width: 12px;
-                border: none;
-            }
-            QScrollBar::handle:vertical {
-                background-color: #505050;
+            }}
+            QMenu::item:selected {{
+                background-color: {t['menu_selected']};
+            }}
+            QMessageBox {{
+                background-color: {t['panel_bg']};
+                color: {t['text']};
+            }}
+            QMessageBox QLabel {{
+                color: {t['text']};
+                background: transparent;
+            }}
+            QMessageBox QPushButton {{
+                background-color: {t['input_bg']};
+                color: {t['text']};
+                border: 1px solid {t['input_border']};
                 border-radius: 6px;
-            }
-            QScrollBar::handle:vertical:hover {
-                background-color: #707070;
-            }
-            QScrollBar:horizontal {
-                background-color: #2d2d2d;
-                height: 12px;
-                border: none;
-            }
-            QScrollBar::handle:horizontal {
-                background-color: #505050;
+                min-width: 80px;
+                padding: 6px 12px;
+                font-weight: 600;
+            }}
+            QMessageBox QPushButton:hover {{
+                border: 1px solid {t['input_hover']};
+            }}
+            QMessageBox QPushButton:pressed {{
+                background-color: {t['panel_bg']};
+            }}
+            QInputDialog, QColorDialog {{
+                background-color: {t['panel_bg']};
+                color: {t['text']};
+            }}
+            QInputDialog QLabel, QColorDialog QLabel {{
+                color: {t['text']};
+                background: transparent;
+            }}
+            QInputDialog QLineEdit,
+            QInputDialog QComboBox,
+            QColorDialog QLineEdit,
+            QColorDialog QSpinBox {{
+                background-color: {t['input_bg']};
+                color: {t['text']};
+                border: 1px solid {t['input_border']};
+                border-radius: 5px;
+                padding: 4px 8px;
+            }}
+            QInputDialog QLineEdit:focus,
+            QInputDialog QComboBox:focus,
+            QColorDialog QLineEdit:focus,
+            QColorDialog QSpinBox:focus {{
+                border: 1px solid {t['accent']};
+            }}
+            QInputDialog QPushButton, QColorDialog QPushButton {{
+                background-color: {t['input_bg']};
+                color: {t['text']};
+                border: 1px solid {t['input_border']};
                 border-radius: 6px;
-            }
-            QScrollBar::handle:horizontal:hover {
-                background-color: #707070;
-            }
+                min-width: 80px;
+                padding: 6px 12px;
+                font-weight: 600;
+            }}
+            QInputDialog QPushButton:hover, QColorDialog QPushButton:hover {{
+                border: 1px solid {t['input_hover']};
+            }}
+            QInputDialog QPushButton:pressed, QColorDialog QPushButton:pressed {{
+                background-color: {t['panel_bg']};
+            }}
+            QScrollBar:vertical {{
+                background-color: {t['scroll_track']};
+                width: 11px;
+                border: none;
+            }}
+            QScrollBar::handle:vertical {{
+                background-color: {t['scroll_handle']};
+                border-radius: 5px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background-color: {t['scroll_handle_hover']};
+            }}
+            QScrollBar:horizontal {{
+                background-color: {t['scroll_track']};
+                height: 11px;
+                border: none;
+            }}
+            QScrollBar::handle:horizontal {{
+                background-color: {t['scroll_handle']};
+                border-radius: 5px;
+            }}
+            QScrollBar::handle:horizontal:hover {{
+                background-color: {t['scroll_handle_hover']};
+            }}
         """
-        self.setStyleSheet(dark_stylesheet)
+
+    def _setup_light_theme(self):
+        """Backward-compatible wrapper for legacy theme setup."""
+        self.is_dark_mode = False
+        self._setup_styles()
+
+    def _setup_dark_theme(self):
+        """Backward-compatible wrapper for legacy theme setup."""
+        self.is_dark_mode = True
+        self._setup_styles()
+
     def init_ui(self):
         """Initialize user interface with notebook design"""
         # Central widget
         central_widget = QWidget()
+        central_widget.setObjectName("MainCentralWidget")
         self.setCentralWidget(central_widget)
-        
-        # Set background based on theme
-        if self.is_dark_mode:
-            central_widget.setStyleSheet("background-color: #1a1a1a;")
-        else:
-            central_widget.setStyleSheet("background-color: #fefbf3;")
         
         main_layout = QHBoxLayout(central_widget)
         main_layout.setContentsMargins(10, 10, 10, 10)
@@ -534,30 +638,20 @@ class AdvancedNotepadWindow(QMainWindow):
         title_layout = QHBoxLayout()
         title_label = QLabel("📚 MY NOTES")
         title_label.setFont(QFont("Georgia", 15, QFont.Bold))
-        if self.is_dark_mode:
-            title_label.setStyleSheet("""
-                color: #ffffff;
-                background-color: transparent;
-                margin-bottom: 5px;
-                padding: 5px 0px;
-                font-family: Georgia;
-                font-weight: bold;
-            """)
-        else:
-            title_label.setStyleSheet("""
-                color: #a87f4a;
-                background-color: transparent;
-                margin-bottom: 5px;
-                padding: 5px 0px;
-                font-family: Georgia;
-                font-weight: bold;
-            """)
+        title_label.setObjectName("SidebarTitleLabel")
+        self.sidebar_title_label = title_label
         title_layout.addWidget(title_label)
         title_layout.addStretch()
         left_panel.addLayout(title_layout)
         
+        self.sidebar_search = QLineEdit()
+        self.sidebar_search.setPlaceholderText("Search notes...")
+        self.sidebar_search.textChanged.connect(self._on_sidebar_search_changed)
+        left_panel.addWidget(self.sidebar_search)
+        
         # Notes tree with decorative border
         self.notes_tree = QTreeWidget()
+        self.notes_tree.setObjectName("NotesTree")
         self.notes_tree.setHeaderLabel("All Notes")
         self.notes_tree.itemClicked.connect(self._on_note_selected)
         self.notes_tree.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -624,6 +718,7 @@ class AdvancedNotepadWindow(QMainWindow):
         left_panel.addLayout(button_layout)
         
         left_widget = QWidget()
+        left_widget.setObjectName("LeftPanelContainer")
         left_widget.setLayout(left_panel)
         left_widget.setMaximumWidth(320)
         left_widget.setMinimumWidth(250)
@@ -632,107 +727,87 @@ class AdvancedNotepadWindow(QMainWindow):
         right_panel = QVBoxLayout()
         right_panel.setContentsMargins(0, 0, 0, 0)
         
-        # Toolbar with formatting options
-        toolbar = QToolBar("Formatting")
-        toolbar.setIconSize(QSize(20, 20))
-        toolbar.setMovable(False)
+        # Toolbar row 1: formatting
+        self.formatting_toolbar = QToolBar("Formatting")
+        self.formatting_toolbar.setIconSize(QSize(20, 20))
+        self.formatting_toolbar.setMovable(False)
+
+        # Toolbar row 2: new features
+        self.features_toolbar = QToolBar("Features")
+        self.features_toolbar.setIconSize(QSize(20, 20))
+        self.features_toolbar.setMovable(False)
+        toolbar = self.formatting_toolbar
+        toolbar2 = self.features_toolbar
         
         # Title display
         self.note_title_label = QLabel("No note selected")
         self.note_title_label.setFont(QFont("Georgia", 18, QFont.Bold))
-        if self.is_dark_mode:
-            self.note_title_label.setStyleSheet("""
-                color: #ffffff;
-                background-color: transparent;
-                margin: 15px 0px 10px 0px;
-                padding: 5px 0px;
-                font-family: Georgia;
-                font-weight: bold;
-            """)
-        else:
-            self.note_title_label.setStyleSheet("""
-                color: #a87f4a;
-                background-color: transparent;
-                margin: 15px 0px 10px 0px;
-                padding: 5px 0px;
-                font-family: Georgia;
-                font-weight: bold;
-            """)
+        self.note_title_label.setObjectName("NoteTitleLabel")
         right_panel.addWidget(self.note_title_label)
         
         self.addToolBar(toolbar)
+        self.addToolBarBreak()
+        self.addToolBar(toolbar2)
         
-        # Formatting toolbar - same styling for both light and dark modes
-        toolbar.setStyleSheet("""
-            QToolBar {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #f0e8dc, stop:1 #e2d5c3);
-                border: 1px solid #d9cbbe;
-                border-radius: 8px;
-                padding: 10px;
-                margin: 0px;
-                spacing: 4px;
-                min-height: 50px;
-            }
-            QToolBar QLabel {
-                color: #a87f4a;
-                font-weight: bold;
-                margin: 0px 3px;
-            }
-            QToolBar QPushButton {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #d4a574, stop:1 #b8895f);
-                color: white;
-                border: none;
-                border-radius: 5px;
-                padding: 6px 12px;
-                font-weight: bold;
-                min-height: 32px;
-                max-height: 32px;
-                min-width: 40px;
-            }
-            QToolBar QPushButton:hover {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #dab080, stop:1 #c0945b);
-                border: none;
-            }
-            QToolBar QPushButton:pressed {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #c89560, stop:1 #a8743f);
-            }
-            QToolBar QPushButton:checked {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                          stop:0 #b8895f, stop:1 #9d6f42);
-                border: 1px solid #7a5030;
-            }
-            QToolBar QComboBox {
-                background-color: #fef9f3;
-                color: #2c2c2c;
-                border: 1.5px solid #c9bba8;
-                border-radius: 4px;
-                padding: 6px 8px;
-                min-height: 32px;
-                max-height: 32px;
-                min-width: 60px;
-                font-weight: 500;
-            }
-            QToolBar QComboBox:hover {
-                border: 1.5px solid #d4a574;
-                background-color: #fffbf7;
-            }
-            QToolBar QComboBox::drop-down {
-                border: none;
-                background-color: transparent;
-            }
-            QToolBar QComboBox QAbstractItemView {
-                background-color: #fef9f3;
-                color: #2c2c2c;
-                selection-background-color: #e8dcc5;
-                border: 1px solid #c9bba8;
-            }
-        """)
-        
-        # Bold button
+        # Toolbar styles are applied by the global tokenized stylesheet.
+
+        # ── Toolbar 2: new feature buttons ──
+        self.features_label = QLabel("  Features: ")
+        self.features_label.setObjectName("ToolbarContextLabel")
+        toolbar2.addWidget(self.features_label)
+
+        highlight_btn2 = QPushButton("🎨 Highlight")
+        highlight_btn2.setMinimumHeight(32)
+        highlight_btn2.setMaximumHeight(32)
+        highlight_btn2.setToolTip("Highlight selected text with a background color")
+        highlight_btn2.clicked.connect(self._on_highlight_text)
+        toolbar2.addWidget(highlight_btn2)
+
+        checklist_btn2 = QPushButton("☑ Checklist")
+        checklist_btn2.setMinimumHeight(32)
+        checklist_btn2.setMaximumHeight(32)
+        checklist_btn2.setToolTip("Insert a checklist item (Ctrl+Shift+L)")
+        checklist_btn2.clicked.connect(self._on_insert_checklist_item)
+        toolbar2.addWidget(checklist_btn2)
+
+        self.pin_btn = QPushButton("📌 Pin")
+        self.pin_btn.setMinimumHeight(32)
+        self.pin_btn.setMaximumHeight(32)
+        self.pin_btn.setToolTip("Pin/unpin current note to top of sidebar")
+        self.pin_btn.clicked.connect(self._on_toggle_current_note_pin)
+        toolbar2.addWidget(self.pin_btn)
+
+        export_btn2 = QPushButton("📤 Export")
+        export_btn2.setMinimumHeight(32)
+        export_btn2.setMaximumHeight(32)
+        export_btn2.setToolTip("Export current note as .txt or .html")
+        export_btn2.clicked.connect(self._on_export_note)
+        toolbar2.addWidget(export_btn2)
+
+        self.theme_toggle_btn = QPushButton("🌙 Dark Mode" if not self.is_dark_mode else "☀ Light Mode")
+        self.theme_toggle_btn.setMinimumHeight(32)
+        self.theme_toggle_btn.setMaximumHeight(32)
+        self.theme_toggle_btn.setToolTip("Toggle dark/light theme")
+        self.theme_toggle_btn.clicked.connect(self._on_toggle_theme)
+        toolbar2.addWidget(self.theme_toggle_btn)
+
+        toolbar2.addSeparator()
+
+        prefs_btn2 = QPushButton("⚙️ Prefs")
+        prefs_btn2.setMinimumHeight(32)
+        prefs_btn2.setMaximumHeight(32)
+        prefs_btn2.setToolTip("Open preferences and settings")
+        prefs_btn2.clicked.connect(self._on_preferences)
+        toolbar2.addWidget(prefs_btn2)
+
+        help_btn2 = QPushButton("❓ Help")
+        help_btn2.setMinimumHeight(32)
+        help_btn2.setMaximumHeight(32)
+        help_btn2.setToolTip("View comprehensive guide and feature documentation")
+        help_btn2.clicked.connect(self._on_help)
+        toolbar2.addWidget(help_btn2)
+
+        # ── Toolbar 1: formatting buttons ──
         self.bold_btn = QPushButton("𝐁")
         self.bold_btn.setMaximumWidth(45)
         self.bold_btn.setMinimumHeight(32)
@@ -790,57 +865,15 @@ class AdvancedNotepadWindow(QMainWindow):
         toolbar.addSeparator()
         
         # Font size
-        size_label = QLabel("  Size: ")
-        # Keep the same dark text color for both themes since ribbon is golden
-        size_label.setStyleSheet("color: #2c2c2c; font-weight: bold;")
-        toolbar.addWidget(size_label)
+        self.size_label = QLabel("  Size: ")
+        self.size_label.setObjectName("ToolbarContextLabel")
+        toolbar.addWidget(self.size_label)
         self.font_size_combo = QComboBox()
         self.font_size_combo.addItems(['8', '10', '12', '14', '16', '18', '20', '24', '28', '32'])
         self.font_size_combo.setCurrentText("12")
         self.font_size_combo.setMaximumWidth(75)
         self.font_size_combo.setMinimumHeight(32)
         self.font_size_combo.setMaximumHeight(32)
-        # Apply consistent styling for both light and dark modes
-        if self.is_dark_mode:
-            self.font_size_combo.setStyleSheet("""
-                QComboBox {
-                    background-color: #fef9f3;
-                    color: #2c2c2c;
-                    border: 1px solid #c9bba8;
-                    border-radius: 3px;
-                    padding: 6px 8px;
-                }
-                QComboBox::drop-down {
-                    border: none;
-                    background-color: #fef9f3;
-                }
-                QComboBox QAbstractItemView {
-                    background-color: #f5f5f5;
-                    color: #2c2c2c;
-                    selection-background-color: #d4a574;
-                    border: 1px solid #c9bba8;
-                }
-            """)
-        else:
-            self.font_size_combo.setStyleSheet("""
-                QComboBox {
-                    background-color: #fef9f3;
-                    color: #2c2c2c;
-                    border: 1px solid #c9bba8;
-                    border-radius: 3px;
-                    padding: 6px 8px;
-                }
-                QComboBox::drop-down {
-                    border: none;
-                    background-color: #fef9f3;
-                }
-                QComboBox QAbstractItemView {
-                    background-color: #f5f5f5;
-                    color: #2c2c2c;
-                    selection-background-color: #d4a574;
-                    border: 1px solid #c9bba8;
-                }
-            """)
         self.font_size_combo.currentTextChanged.connect(self._on_font_size_changed)
         toolbar.addWidget(self.font_size_combo)
         
@@ -854,7 +887,7 @@ class AdvancedNotepadWindow(QMainWindow):
         color_btn.setToolTip("Change text color")
         color_btn.clicked.connect(self._on_color_picker)
         toolbar.addWidget(color_btn)
-        
+
         toolbar.addSeparator()
         
         # Link button
@@ -884,7 +917,7 @@ class AdvancedNotepadWindow(QMainWindow):
         find_btn.setToolTip("Find and replace text")
         find_btn.clicked.connect(self._on_find_replace)
         toolbar.addWidget(find_btn)
-        
+
         toolbar.addSeparator()
         
         # Table button
@@ -942,31 +975,11 @@ class AdvancedNotepadWindow(QMainWindow):
         math_btn.setMenu(math_menu)
         toolbar.addWidget(math_btn)
         
-        # Separator before help button
-        toolbar.addSeparator()
-        
-        # Help button
-        help_btn = QPushButton("❓ Help")
-        help_btn.setMaximumWidth(85)
-        help_btn.setMinimumHeight(32)
-        help_btn.setMaximumHeight(32)
-        help_btn.setToolTip("View comprehensive guide and feature documentation")
-        help_btn.clicked.connect(self._on_help)
-        toolbar.addWidget(help_btn)
-        
-        # Preferences button
-        prefs_btn = QPushButton("⚙️ Prefs")
-        prefs_btn.setMaximumWidth(95)
-        prefs_btn.setMinimumHeight(32)
-        prefs_btn.setMaximumHeight(32)
-        prefs_btn.setToolTip("Open preferences and settings")
-        prefs_btn.clicked.connect(self._on_preferences)
-        toolbar.addWidget(prefs_btn)
-        
-        # Dark mode removed — no theme toggle displayed
+
         
         # Text editor with notebook styling
         self.text_editor = LinkTextEdit()
+        self.text_editor.setObjectName("EditorText")
         self.text_editor.setPlaceholderText("👉 First, create a new note or open an existing one from the sidebar.\n\nAfter selecting a note, you can start typing here.\nAuto-saves every 5 seconds.\nSupports markdown with enabled markdown mode.")
         self.text_editor.textChanged.connect(self._on_text_changed)
         self.text_editor.link_clicked.connect(self._on_link_clicked)
@@ -975,40 +988,27 @@ class AdvancedNotepadWindow(QMainWindow):
         right_panel.addWidget(self.text_editor)
 
         # Keyboard shortcuts for formatting
-        try:
-            QShortcut(QKeySequence("Ctrl+B"), self).activated.connect(self._shortcut_bold)
-            QShortcut(QKeySequence("Ctrl+I"), self).activated.connect(self._shortcut_italic)
-            QShortcut(QKeySequence("Ctrl+U"), self).activated.connect(self._shortcut_underline)
-        except Exception:
-            pass
+        if not self.shortcuts_initialized:
+            try:
+                QShortcut(QKeySequence("Ctrl+B"), self).activated.connect(self._shortcut_bold)
+                QShortcut(QKeySequence("Ctrl+I"), self).activated.connect(self._shortcut_italic)
+                QShortcut(QKeySequence("Ctrl+U"), self).activated.connect(self._shortcut_underline)
+                QShortcut(QKeySequence("Ctrl+Shift+L"), self).activated.connect(self._on_insert_checklist_item)
+                self.shortcuts_initialized = True
+            except Exception:
+                pass
         
         # Stats
         stats_layout = QHBoxLayout()
         self.stats_label = QLabel("No note selected")
         self.stats_label.setFont(QFont("Segoe UI", 10))
-        if self.is_dark_mode:
-            self.stats_label.setStyleSheet("""
-                color: #ffffff;
-                font-weight: 500;
-                background-color: #2d2d2d;
-                padding: 6px 12px;
-                border-radius: 4px;
-                border: 2px solid #505050;
-            """)
-        else:
-            self.stats_label.setStyleSheet("""
-                color: #a87f4a;
-                font-weight: 500;
-                background-color: #f5ead8;
-                padding: 6px 12px;
-                border-radius: 4px;
-                border: 1px solid #d9cbbe;
-            """)
+        self.stats_label.setObjectName("StatsLabel")
         stats_layout.addWidget(self.stats_label)
         stats_layout.addStretch()
         right_panel.addLayout(stats_layout)
         
         right_widget = QWidget()
+        right_widget.setObjectName("RightPanelContainer")
         right_widget.setLayout(right_panel)
         
         # Splitter for resizable layout
@@ -1020,6 +1020,8 @@ class AdvancedNotepadWindow(QMainWindow):
         splitter.setCollapsible(0, False)
         
         main_layout.addWidget(splitter)
+        self._apply_theme_to_runtime_widgets()
+        self._sync_pin_button()
     
     def setup_signals(self):
         """Setup signal connections"""
@@ -1028,35 +1030,86 @@ class AdvancedNotepadWindow(QMainWindow):
         self.note_manager.note_deleted.connect(self._on_note_manager_changed)
         self.note_manager.notes_list_changed.connect(self._on_notes_list_changed)
     
-    def load_notes_tree(self):
-        """Load all notes into the tree view"""
+    def _get_pinned_notes(self):
+        """Return pinned note IDs from settings."""
+        return [note_id for note_id in self.settings.get_pinned_notes() if note_id]
+
+    def _set_pinned_notes(self, pinned_ids):
+        """Persist pinned notes list."""
+        self.settings.set("pinned_notes", pinned_ids)
+
+    def _cleanup_pinned_notes(self, valid_note_ids):
+        """Remove deleted/missing notes from pinned list."""
+        existing = self._get_pinned_notes()
+        cleaned = [note_id for note_id in existing if note_id in valid_note_ids]
+        if cleaned != existing:
+            self._set_pinned_notes(cleaned)
+        return set(cleaned)
+
+    def _is_note_pinned(self, note_id):
+        """Check if note is pinned."""
+        return note_id in set(self._get_pinned_notes())
+
+    def _format_tree_title(self, note_id, title):
+        """Build tree title with selected/pinned markers."""
+        markers = []
+        if note_id == self.current_note_id:
+            markers.append("✓")
+        if self._is_note_pinned(note_id):
+            markers.append("📌")
+        if markers:
+            return f"{' '.join(markers)} {title}"
+        return title
+
+    def load_notes_tree(self, query_text=None):
+        """Load notes into the sidebar with pin sorting and optional filter."""
+        if query_text is None and hasattr(self, "sidebar_search"):
+            query_text = self.sidebar_search.text()
+        query_text = (query_text or "").strip().lower()
+
         self.notes_tree.clear()
         self.notes_map.clear()
-        
+
         notes = self.note_manager.get_all_notes()
-        for note_id, metadata in sorted(notes.items(), key=lambda x: x[1]["title"]):
-            # Display title without checkmark initially
-            item = QTreeWidgetItem([metadata["title"]])
+        pinned_set = self._cleanup_pinned_notes(set(notes.keys()))
+        sorted_notes = sorted(
+            notes.items(),
+            key=lambda x: (0 if x[0] in pinned_set else 1, x[1].get("title", "").lower())
+        )
+
+        for note_id, metadata in sorted_notes:
+            title = metadata.get("title", "Untitled")
+            if query_text and query_text not in title.lower():
+                continue
+            item = QTreeWidgetItem([self._format_tree_title(note_id, title)])
             item.setData(0, Qt.UserRole, note_id)
             self.notes_tree.addTopLevelItem(item)
+            self.notes_map[note_id] = item
+
+        if self.current_note_id and self.current_note_id in self.notes_map:
+            self.notes_tree.setCurrentItem(self.notes_map[self.current_note_id])
+
+        self._sync_pin_button()
+
+    def _select_note_in_tree(self, note_id):
+        """Select a note in the tree if present and load it."""
+        item = self.notes_map.get(note_id)
+        if item is None:
+            return False
+        self.notes_tree.setCurrentItem(item)
+        self._on_note_selected(item)
+        return True
     
     def _update_tree_checkmarks(self):
-        """Update tree items to show checkmark for selected note"""
+        """Update tree items to reflect selected and pinned markers."""
         for i in range(self.notes_tree.topLevelItemCount()):
             item = self.notes_tree.topLevelItem(i)
             note_id = item.data(0, Qt.UserRole)
-            
-            # Get original title from note manager
             note_data = self.note_manager.get_note(note_id)
             if note_data:
-                title = note_data["title"]
-                if note_id == self.current_note_id:
-                    # Add checkmark for selected note
-                    item.setText(0, f"✓ {title}")
-                else:
-                    # Remove checkmark for non-selected notes
-                    item.setText(0, title)
-    
+                title = note_data.get("title", "Untitled")
+                item.setText(0, self._format_tree_title(note_id, title))
+
     def _on_note_selected(self, item, column=0):
         """Handle note selection from tree"""
         self.current_note_id = item.data(0, Qt.UserRole)
@@ -1071,6 +1124,7 @@ class AdvancedNotepadWindow(QMainWindow):
                 
                 # Update checkmarks in tree
                 self._update_tree_checkmarks()
+                self._sync_pin_button()
                 
                 # Block text changed signal temporarily
                 self.text_editor.blockSignals(True)
@@ -1101,6 +1155,70 @@ class AdvancedNotepadWindow(QMainWindow):
                 self._update_stats()
                 self.stats_label.setText(f"Modified: {note_data.get('modified_at', 'N/A')[:10]}")
 
+    def _on_sidebar_search_changed(self, text):
+        """Filter sidebar notes by search text."""
+        self.load_notes_tree(text)
+        self._update_tree_checkmarks()
+
+    def _sync_pin_button(self):
+        """Sync the pin button label/state for current note."""
+        if not hasattr(self, "pin_btn"):
+            return
+
+        has_note = bool(self.current_note_id)
+        self.pin_btn.setEnabled(has_note)
+        if not has_note:
+            self.pin_btn.setText("📌 Pin")
+            return
+
+        self.pin_btn.setText("📌 Unpin" if self._is_note_pinned(self.current_note_id) else "📌 Pin")
+
+    def _on_toggle_current_note_pin(self):
+        """Pin/unpin current note."""
+        if not self.current_note_id:
+            QMessageBox.information(self, "No Selection", "Please select a note first")
+            return
+        self._toggle_note_pin(self.current_note_id)
+
+    def _toggle_note_pin(self, note_id):
+        """Toggle pin state for a note and refresh tree."""
+        pinned = self._get_pinned_notes()
+        if note_id in pinned:
+            pinned = [nid for nid in pinned if nid != note_id]
+        else:
+            pinned.append(note_id)
+        self._set_pinned_notes(pinned)
+
+        search_text = self.sidebar_search.text() if hasattr(self, "sidebar_search") else ""
+        self.load_notes_tree(search_text)
+        self._update_tree_checkmarks()
+        self._sync_pin_button()
+
+    def _update_theme_toggle_button(self):
+        """Set theme toggle button text."""
+        if hasattr(self, "theme_toggle_btn"):
+            self.theme_toggle_btn.setText("\u2600 Light Mode" if self.is_dark_mode else "\U0001F319 Dark Mode")
+
+    def _apply_theme_to_runtime_widgets(self):
+        """Update non-global widget styles after theme change."""
+        if hasattr(self, "status_bar"):
+            self._apply_status_bar_theme()
+
+        # Re-polish widgets after stylesheet refresh so object-name selectors apply instantly.
+        for widget in [self, self.centralWidget(), getattr(self, "formatting_toolbar", None), getattr(self, "features_toolbar", None)]:
+            if widget and widget.style():
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
+
+        self._update_theme_toggle_button()
+
+    def _on_toggle_theme(self):
+        """Toggle dark/light theme and persist preference."""
+        self.is_dark_mode = not self.is_dark_mode
+        self.settings.set_theme("dark" if self.is_dark_mode else "light")
+        self._setup_styles()
+        self._apply_theme_to_runtime_widgets()
+
     
     def _on_new_note(self):
         """Handle new note creation"""
@@ -1112,12 +1230,12 @@ class AdvancedNotepadWindow(QMainWindow):
             if title:
                 note_id = self.note_manager.create_note(title, "", tags)
                 self.load_notes_tree()
-                # Select the new note
-                for i in range(self.notes_tree.topLevelItemCount()):
-                    item = self.notes_tree.topLevelItem(i)
-                    if item.data(0, Qt.UserRole) == note_id:
-                        self.notes_tree.setCurrentItem(item)
-                        self._on_note_selected(item)
+                if not self._select_note_in_tree(note_id):
+                    # New note may be filtered out by current search query.
+                    if hasattr(self, "sidebar_search"):
+                        self.sidebar_search.clear()
+                    self.load_notes_tree()
+                    self._select_note_in_tree(note_id)
             else:
                 QMessageBox.warning(self, "Invalid Input", "Please enter a note title")
     
@@ -1131,10 +1249,18 @@ class AdvancedNotepadWindow(QMainWindow):
             )
             
             if reply == QMessageBox.Yes:
+                deleted_note_id = self.current_note_id
                 self.note_manager.delete_note(self.current_note_id)
+                if self._is_note_pinned(deleted_note_id):
+                    self._toggle_note_pin(deleted_note_id)
                 self.current_note_id = None
+                self.has_valid_note_open = False
                 self.text_editor.clear()
+                self.text_editor.setEnabled(False)
+                self.note_title_label.setText("No note selected")
+                self.stats_label.setText("No note selected")
                 self.load_notes_tree()
+                self._sync_pin_button()
         else:
             QMessageBox.information(self, "No Selection", "Please select a note to delete")
     
@@ -1148,8 +1274,7 @@ class AdvancedNotepadWindow(QMainWindow):
             # Store plain text directly - rendering will be done on load based on markdown setting
             self.auto_save.mark_dirty(self.current_note_id, plain_text)
             self._update_stats()
-            self.auto_save_label.setText("⏱ Auto-save: Pending...")
-            self.auto_save_label.setStyleSheet("color: #f39c12;")
+            self._set_auto_save_state("pending")
     
     def _update_stats(self):
         """Update word and character count"""
@@ -1161,8 +1286,7 @@ class AdvancedNotepadWindow(QMainWindow):
     def _on_auto_save(self, note_id, content):
         """Handle auto-save"""
         self.note_manager.update_note(note_id, content)
-        self.auto_save_label.setText("✓ Auto-save: Saved")
-        self.auto_save_label.setStyleSheet("color: #2ecc71;")
+        self._set_auto_save_state("saved")
     
     def _on_bold(self):
         """Toggle bold formatting"""
@@ -1194,11 +1318,97 @@ class AdvancedNotepadWindow(QMainWindow):
     
     def _on_color_picker(self):
         """Open color picker"""
-        color = QColorDialog.getColor(Qt.black, self, "Choose Text Color")
+        color = QColorDialog.getColor(
+            Qt.black,
+            self,
+            "Choose Text Color",
+            options=QColorDialog.DontUseNativeDialog,
+        )
         if color.isValid():
             fmt = QTextCharFormat()
             fmt.setForeground(color)
             self.text_editor.mergeCurrentCharFormat(fmt)
+
+    def _on_highlight_text(self):
+        """Highlight selected text with background color."""
+        if not self.current_note_id:
+            QMessageBox.information(self, "No Selection", "Please select a note first")
+            return
+
+        cursor = self.text_editor.textCursor()
+        if not cursor.hasSelection():
+            QMessageBox.information(self, "Highlight Text", "Select text to highlight first.")
+            return
+
+        color = QColorDialog.getColor(
+            QColor("#fff59d"),
+            self,
+            "Choose Highlight Color",
+            options=QColorDialog.DontUseNativeDialog,
+        )
+        if color.isValid():
+            fmt = QTextCharFormat()
+            fmt.setBackground(color)
+            cursor.mergeCharFormat(fmt)
+            self.text_editor.mergeCurrentCharFormat(fmt)
+            self._on_text_changed()
+
+    def _on_insert_checklist_item(self):
+        """Insert a checklist item at the cursor."""
+        if not self.current_note_id:
+            QMessageBox.information(self, "No Selection", "Please select a note first")
+            return
+
+        cursor = self.text_editor.textCursor()
+        if cursor.positionInBlock() != 0:
+            cursor.insertText("\n")
+        cursor.insertText("☐ ")
+        self.text_editor.setTextCursor(cursor)
+        self._on_text_changed()
+
+    def _on_export_note(self):
+        """Export current note as .txt or .html."""
+        if not self.current_note_id:
+            QMessageBox.information(self, "No Selection", "Please select a note first")
+            return
+
+        note_data = self.note_manager.get_note(self.current_note_id)
+        if not note_data:
+            QMessageBox.warning(self, "Export Failed", "Could not load note data.")
+            return
+
+        title = note_data.get("title", "note").strip() or "note"
+        safe_name = "".join(ch for ch in title if ch not in '<>:/\\|?*"').strip() or "note"
+        default_path = os.path.join(self.settings.get_data_path(), f"{safe_name}.txt")
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export Note",
+            default_path,
+            "Text File (*.txt);;HTML File (*.html)"
+        )
+        if not file_path:
+            return
+
+        lower_path = file_path.lower()
+        if not lower_path.endswith((".txt", ".html", ".htm")):
+            if "HTML" in selected_filter:
+                file_path += ".html"
+            else:
+                file_path += ".txt"
+            lower_path = file_path.lower()
+
+        try:
+            if lower_path.endswith((".html", ".htm")):
+                html_content = self.text_editor.toHtml()
+                with open(file_path, "w", encoding="utf-8") as f:
+                    f.write(html_content)
+            else:
+                text_content = self.text_editor.toPlainText()
+                with open(file_path, "w", encoding="utf-8") as f:
+                    f.write(text_content)
+            QMessageBox.information(self, "Export Complete", f"Note exported to:\n{file_path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", f"Could not export note:\n{exc}")
     
     def _insert_math_symbol(self, symbol):
         """Insert a mathematical symbol into the text editor"""
@@ -1303,26 +1513,26 @@ class AdvancedNotepadWindow(QMainWindow):
             
             if find_text:
                 doc = self.text_editor.document()
-                cursor = QTextCursor(doc)
-                
-                count = 0
-                while True:
-                    cursor = doc.find(find_text, cursor)
-                    if cursor.isNull():
-                        break
-                    count += 1
                 
                 if hasattr(dialog, 'replace_all') and dialog.replace_all:
                     cursor = QTextCursor(doc)
+                    count = 0
                     while True:
                         cursor = doc.find(find_text, cursor)
                         if cursor.isNull():
                             break
                         cursor.insertText(replace_text)
-                    
+                        count += 1
                     self._on_text_changed()
                     QMessageBox.information(self, "Replace Complete", f"Replaced {count} occurrence(s)")
                 else:
+                    cursor = QTextCursor(doc)
+                    count = 0
+                    while True:
+                        cursor = doc.find(find_text, cursor)
+                        if cursor.isNull():
+                            break
+                        count += 1
                     QMessageBox.information(self, "Find Complete", f"Found {count} occurrence(s)")
     
     def _on_tree_context_menu(self, position):
@@ -1331,14 +1541,22 @@ class AdvancedNotepadWindow(QMainWindow):
         if not item:
             return
         
+        note_id = item.data(0, Qt.UserRole)
+        self.notes_tree.setCurrentItem(item)
+        self.current_note_id = note_id
+        self._sync_pin_button()
+
         menu = QMenu()
+        pin_action = menu.addAction("Unpin" if self._is_note_pinned(note_id) else "Pin")
         rename_action = menu.addAction("Rename")
         view_action = menu.addAction("View Links")
         delete_action = menu.addAction("Delete")
         
         action = menu.exec_(self.notes_tree.mapToGlobal(position))
         
-        if action == rename_action:
+        if action == pin_action:
+            self._toggle_note_pin(note_id)
+        elif action == rename_action:
             self._rename_note(item)
         elif action == view_action:
             self._view_links(item)
@@ -1348,7 +1566,8 @@ class AdvancedNotepadWindow(QMainWindow):
     def _rename_note(self, item):
         """Rename a note"""
         note_id = item.data(0, Qt.UserRole)
-        current_title = item.text(0)
+        note_data = self.note_manager.get_note(note_id)
+        current_title = note_data["title"] if note_data else item.text(0)
         
         dialog = RenameNoteDialog(current_title, self)
         if dialog.exec_() == RenameNoteDialog.Accepted:
@@ -1383,13 +1602,15 @@ class AdvancedNotepadWindow(QMainWindow):
     
     def _on_link_clicked(self, note_id):
         """Handle link click in text editor"""
-        # Find and select the linked note
-        for i in range(self.notes_tree.topLevelItemCount()):
-            item = self.notes_tree.topLevelItem(i)
-            if item.data(0, Qt.UserRole) == note_id:
-                self.notes_tree.setCurrentItem(item)
-                self._on_note_selected(item)
-                return
+        if self._select_note_in_tree(note_id):
+            return
+
+        # Note may be hidden by sidebar filter.
+        if hasattr(self, "sidebar_search"):
+            self.sidebar_search.clear()
+        self.load_notes_tree()
+        if self._select_note_in_tree(note_id):
+            return
         
         QMessageBox.warning(self, "Link Not Found", "The linked note could not be found.")
     
@@ -1456,24 +1677,12 @@ class AdvancedNotepadWindow(QMainWindow):
     def _show_startup_dialog(self):
         """Load existing notes on startup - no auto-creation"""
         try:
-            all_notes = self.note_manager.get_all_notes()
-            
-            # Ensure all_notes is a list
-            if not isinstance(all_notes, list):
-                all_notes = []
-            
-            # If notes exist, auto-load first one
-            if all_notes and len(all_notes) > 0:
-                first_note_id = all_notes[0]['id']
-                for i in range(self.notes_tree.topLevelItemCount()):
-                    item = self.notes_tree.topLevelItem(i)
-                    if item.data(0, Qt.UserRole) == first_note_id:
-                        self.notes_tree.setCurrentItem(item)
-                        self._on_note_selected(item)
-                        break
-            # If no notes exist, don't create one - let user manually create via "New Note" button
-        except Exception as e:
-            pass  # Silently ignore errors on startup
+            if self.notes_tree.topLevelItemCount() > 0:
+                first_item = self.notes_tree.topLevelItem(0)
+                self.notes_tree.setCurrentItem(first_item)
+                self._on_note_selected(first_item)
+        except Exception:
+            pass
     
     def _create_startup_note(self):
         """Create a new note from startup dialog"""
@@ -1485,17 +1694,16 @@ class AdvancedNotepadWindow(QMainWindow):
             if title:
                 note_id = self.note_manager.create_note(title, "", tags)
                 self.load_notes_tree()
-                # Select the newly created note
-                for i in range(self.notes_tree.topLevelItemCount()):
-                    item = self.notes_tree.topLevelItem(i)
-                    if item.data(0, Qt.UserRole) == note_id:
-                        self.notes_tree.setCurrentItem(item)
-                        self._on_note_selected(item)
-                        break
+                if not self._select_note_in_tree(note_id):
+                    if hasattr(self, "sidebar_search"):
+                        self.sidebar_search.clear()
+                    self.load_notes_tree()
+                    self._select_note_in_tree(note_id)
             else:
                 QMessageBox.warning(self, "Invalid Input", "Please enter a note title")
                 # Show startup dialog again if no title entered
                 self._show_startup_dialog()
+
     def closeEvent(self, event):
         """Handle application close"""
         self.auto_save.force_save()

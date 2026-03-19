@@ -27,8 +27,9 @@ class EncryptionManager:
     
     def _get_default_password(self) -> str:
         """Get or create default encryption password"""
-        password_file = "data/.encryption_key"
-        os.makedirs("data", exist_ok=True)
+        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        password_file = os.path.join(base_dir, "data", ".encryption_key")
+        os.makedirs(os.path.dirname(password_file), exist_ok=True)
         
         if os.path.exists(password_file):
             with open(password_file, 'r') as f:
@@ -45,7 +46,7 @@ class EncryptionManager:
         try:
             # If password looks like a Fernet key, use it directly
             if isinstance(self.master_password, str) and len(self.master_password) > 40:
-                self.cipher_suite = Fernet(self.master_password)
+                self.cipher_suite = Fernet(self.master_password.encode() if isinstance(self.master_password, str) else self.master_password)
             else:
                 # Derive key from password using SHA256 (simpler but secure for our use)
                 password_bytes = self.master_password.encode()
@@ -131,7 +132,7 @@ class EncryptionManager:
             decoded = base64.b64decode(content)
             # Encrypted content should start with Fernet version byte
             return decoded[0:1] == b'\x80' if decoded else False
-        except:
+        except Exception:
             return False
     
     def encrypt_file(self, file_path: str) -> bool:

@@ -35,15 +35,16 @@ class MarkdownProcessor:
         if not text:
             return text
         
-        html = escape(text)
-        
-        # Code blocks first (preserve content)
+        # Save code blocks before any processing (raw, unescaped)
         code_blocks = []
         def save_code_block(match):
             code_blocks.append(match.group(0))
             return f"__CODE_BLOCK_{len(code_blocks)-1}__"
         
-        html = re.sub(r'```[\s\S]*?```', save_code_block, html)
+        text = re.sub(r'```[\s\S]*?```', save_code_block, text)
+        
+        # Escape HTML special chars in the remaining text only
+        html = escape(text)
         
         # Inline code
         html = re.sub(r'`([^`]+)`', r'<code style="background-color: #f0e6d2; padding: 2px 4px; border-radius: 3px; font-family: monospace;">\1</code>', html)
@@ -68,7 +69,7 @@ class MarkdownProcessor:
         html = re.sub(r'\[(.*?)\]\((.*?)\)', r'<a href="\2" style="color: #d4a574;">\1</a>', html)
         
         # Blockquotes
-        html = re.sub(r'^> (.*?)$', r'<div style="border-left: 4px solid #d4a574; padding-left: 12px; margin: 8px 0; color: #5a5a5a; font-style: italic;">\1</div>', html, flags=re.MULTILINE)
+        html = re.sub(r'^&gt; (.*?)$', r'<div style="border-left: 4px solid #d4a574; padding-left: 12px; margin: 8px 0; color: #5a5a5a; font-style: italic;">\1</div>', html, flags=re.MULTILINE)
         
         # Unordered lists
         html = re.sub(r'^[\*\-] (.*?)$', r'<div style="margin-left: 20px; margin: 4px 0;">• \1</div>', html, flags=re.MULTILINE)
@@ -78,7 +79,6 @@ class MarkdownProcessor:
         
         # Restore code blocks
         for i, code_block in enumerate(code_blocks):
-            # Check if it has language specification
             match = re.match(r'```(\w*)\n([\s\S]*?)\n```', code_block)
             if match:
                 language = match.group(1) or 'text'

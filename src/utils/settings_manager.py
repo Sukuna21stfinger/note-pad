@@ -18,13 +18,14 @@ class SettingsManager:
     """Manage application settings and preferences"""
     
     DEFAULT_SETTINGS = {
-        'theme': 'light',  # light or dark
-        'auto_save_interval': 5000,  # milliseconds
+        'theme': 'light',
+        'auto_save_interval': 5000,
         'markdown_enabled': True,
         'syntax_highlight_enabled': True,
         'font_size': 12,
         'font_family': 'Segoe UI',
-        'data_path': None,  # Will be set to Desktop path if None
+        'data_path': None,
+        'pinned_notes': [],
     }
     
     def __init__(self, settings_file='data/settings.json'):
@@ -90,18 +91,33 @@ class SettingsManager:
     
     def get_theme(self):
         """Get current theme (light or dark)"""
-        # Dark mode removed — always return light
-        return 'light'
-    
+        return self.get('theme', 'light')
+
     def set_theme(self, theme):
         """Set theme"""
-        # Theme setting deprecated (dark mode removed)
-        return
-    
+        self.set('theme', theme)
+
     def is_dark_mode(self):
         """Check if dark mode is enabled"""
-        # Dark mode is no longer supported
-        return False
+        return self.get_theme() == 'dark'
+
+    def get_pinned_notes(self):
+        """Get list of pinned note IDs"""
+        return self.get('pinned_notes', [])
+
+    def pin_note(self, note_id):
+        """Pin a note"""
+        pinned = self.get_pinned_notes()
+        if note_id not in pinned:
+            pinned.append(note_id)
+            self.set('pinned_notes', pinned)
+
+    def unpin_note(self, note_id):
+        """Unpin a note"""
+        pinned = self.get_pinned_notes()
+        if note_id in pinned:
+            pinned.remove(note_id)
+            self.set('pinned_notes', pinned)
     
     def get_auto_save_interval(self):
         """Get auto-save interval in milliseconds"""

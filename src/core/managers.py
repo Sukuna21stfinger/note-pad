@@ -114,9 +114,9 @@ class AutoSaveManager(QObject):
             self.timer.stop()
     
     def force_save(self):
-        self._on_save_timer()
-    
-    def destroy(self):
+        for note_id, content in list(self.pending_changes.items()):
+            self.save_requested.emit(note_id, content)
+        self.pending_changes.clear()
         self.timer.stop()
 
 
